@@ -18,8 +18,8 @@ export interface SearchParams {
   countryCode?: string;
   classificationName?: string;
   segmentName?: string;
-  startDateTime?: string;
-  endDateTime?: string;
+  /** Local-time range, "from,to" with "*" for an open end; see `localWindow`. */
+  localStartEndDateTime?: string;
   venueId?: string;
   /** TM attraction (artist) id — the entity route; see findAttractions. */
   attractionId?: string;
@@ -174,8 +174,7 @@ export async function searchEvents(p: SearchParams): Promise<Concert[]> {
     countryCode: p.countryCode ?? "US",
     classificationName: p.classificationName,
     segmentName: p.segmentName ?? "Music",
-    startDateTime: p.startDateTime,
-    endDateTime: p.endDateTime,
+    localStartEndDateTime: p.localStartEndDateTime,
     venueId: p.venueId,
     attractionId: p.attractionId,
     radius: p.radius,

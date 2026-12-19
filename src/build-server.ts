@@ -11,15 +11,28 @@ import {
   artistMatches,
   byDateAsc,
   dedupeWithinSource,
+  fetchSize,
+  localWindow,
   mergeConcerts,
-  toEnd,
-  toStart,
   venueMatches,
 } from "./merge.js";
 import { resultShape, type Concert } from "./types.js";
 import { formatResults } from "./format.js";
 
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+/**
+ * A real calendar date. Ticketmaster rejects "2027-02-31" outright, and the assistant
+ * calling this does write month ends like that, so name the mistake here.
+ */
+const dateArg = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine(
+    (d) => {
+      const t = new Date(`${d}T00:00:00Z`);
+      return !Number.isNaN(t.getTime()) && t.toISOString().startsWith(d);
+    },
+    { message: "not a real calendar date" },
+  );
 
 /** Default metro radius when a city resolves to coordinates. */
 const DEFAULT_RADIUS_MI = 30;
@@ -75,6 +88,9 @@ export function buildServer(): McpServer {
     return { content: [{ type: "text" as const, text: message }], isError: true };
   }
 
+  const datesSwapped = (a: { startDate?: string; endDate?: string }) =>
+    !!a.startDate && !!a.endDate && a.startDate > a.endDate;
+
   const readOnly = { readOnlyHint: true, openWorldHint: true } as const;
 
   server.registerTool(
@@ -93,8 +109,8 @@ export function buildServer(): McpServer {
         countryCode: z.string().length(2).optional().describe("Two-letter country code; defaults to US"),
         genre: z.string().optional().describe("Genre/classification, e.g. 'Rock', 'Jazz', 'Hip-Hop'"),
         keyword: z.string().optional().describe("Free-text search, e.g. festival or artist name"),
-        startDate: z.string().regex(DATE_RE).optional().describe("Earliest date, YYYY-MM-DD"),
-        endDate: z.string().regex(DATE_RE).optional().describe("Latest date, YYYY-MM-DD"),
+        startDate: dateArg.optional().describe("Earliest date, YYYY-MM-DD"),
+        endDate: dateArg.optional().describe("Latest date, YYYY-MM-DD"),
         maxPrice: z.number().positive().optional().describe("Max ticket price; events with a higher listed minimum are excluded"),
         radius: z.number().positive().optional().describe("Search radius in miles around the city/coords (defaults to 30 when a metro or latlong is used)"),
         size: z.number().int().min(1).max(50).optional().describe("Results to return (default 10)"),
@@ -106,8 +122,8 @@ export function buildServer(): McpServer {
       if (!args.city && !args.stateCode && !args.keyword && !args.latlong) {
         return fail("Please provide a location to search: a city, a state code, coordinates, or a keyword.");
       }
+      if (datesSwapped(args)) return fail(`The start date ${args.startDate} is after the end date ${args.endDate}.`);
       const want = args.size ?? 10;
-      const fetchSize = args.maxPrice != null ? Math.min(Math.max(want * 2, 20), 50) : want;
       const geo = resolveGeo(args.latlong, args.city);
 
       // Open feeds augment a resolved metro only when no genre filter is set — they
@@ -132,9 +148,8 @@ export function buildServer(): McpServer {
           countryCode: args.countryCode,
           classificationName: args.genre,
           keyword: args.keyword,
-          startDateTime: toStart(args.startDate),
-          endDateTime: toEnd(args.endDate),
-          size: fetchSize,
+          localStartEndDateTime: localWindow(args.startDate, args.endDate),
+          size: fetchSize(want),
         }),
         jbId
           ? searchJamBaseEvents({
@@ -210,8 +225,8 @@ export function buildServer(): McpServer {
         latlong: z.string().optional().describe("Geospatial center as 'lat,long'; overrides city for metro-wide coverage."),
         stateCode: z.string().length(2).optional(),
         countryCode: z.string().length(2).optional().describe("Defaults to US"),
-        startDate: z.string().regex(DATE_RE).optional().describe("Earliest date, YYYY-MM-DD"),
-        endDate: z.string().regex(DATE_RE).optional().describe("Latest date, YYYY-MM-DD"),
+        startDate: dateArg.optional().describe("Earliest date, YYYY-MM-DD"),
+        endDate: dateArg.optional().describe("Latest date, YYYY-MM-DD"),
         maxPrice: z.number().positive().optional(),
         radius: z.number().positive().optional().describe("Search radius in miles around the city/coords (defaults to 30 when a metro or latlong is used)"),
         size: z.number().int().min(1).max(50).optional().describe("Results to return (default 10)"),
@@ -220,6 +235,7 @@ export function buildServer(): McpServer {
       annotations: readOnly,
     },
     async (args) => {
+      if (datesSwapped(args)) return fail(`The start date ${args.startDate} is after the end date ${args.endDate}.`);
       const want = args.size ?? 10;
       const geo = resolveGeo(args.latlong, args.city);
       const near = geo?.label ?? args.city;
@@ -256,9 +272,8 @@ export function buildServer(): McpServer {
         radius: geo ? (args.radius ?? DEFAULT_RADIUS_MI) : args.radius,
         stateCode: args.stateCode,
         countryCode: args.countryCode,
-        startDateTime: toStart(args.startDate),
-        endDateTime: toEnd(args.endDate),
-        size: Math.min(Math.max(want, 20), 50),
+        localStartEndDateTime: localWindow(args.startDate, args.endDate),
+        size: fetchSize(want),
       };
       const attractions = await findAttractions(args.artist).catch((e) => {
         console.error(`Attraction lookup failed: ${errMsg(e)}`);
@@ -279,6 +294,9 @@ export function buildServer(): McpServer {
                   console.error(`Attraction "${attractions[i]!.name}" failed: ${errMsg(r.reason)}`);
                 }
               });
+              // Every one failing is an outage, and must not read as "not touring".
+              const first = rs[0]!;
+              if (first.status === "rejected" && rs.every((r) => r.status === "rejected")) throw first.reason;
               return rs.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
             })
           : searchEvents({ ...geoArgs, keyword: args.artist }),
@@ -354,8 +372,8 @@ export function buildServer(): McpServer {
       inputSchema: {
         venue: z.string().min(1).describe("Venue name, e.g. 'Red Rocks', 'The Fillmore'"),
         city: z.string().optional().describe("City to disambiguate the venue"),
-        startDate: z.string().regex(DATE_RE).optional().describe("Earliest date, YYYY-MM-DD"),
-        endDate: z.string().regex(DATE_RE).optional().describe("Latest date, YYYY-MM-DD"),
+        startDate: dateArg.optional().describe("Earliest date, YYYY-MM-DD"),
+        endDate: dateArg.optional().describe("Latest date, YYYY-MM-DD"),
         maxPrice: z.number().positive().optional(),
         size: z.number().int().min(1).max(50).optional().describe("Results to return (default 10)"),
       },
@@ -363,6 +381,7 @@ export function buildServer(): McpServer {
       annotations: readOnly,
     },
     async (args) => {
+      if (datesSwapped(args)) return fail(`The start date ${args.startDate} is after the end date ${args.endDate}.`);
       const want = args.size ?? 10;
 
       // The venue lookup is Ticketmaster's, but the answer isn't: a feed-only room
@@ -386,9 +405,8 @@ export function buildServer(): McpServer {
         venue
           ? searchEvents({
               venueId: venue.id,
-              startDateTime: toStart(args.startDate),
-              endDateTime: toEnd(args.endDate),
-              size: Math.min(Math.max(want, 20), 50),
+              localStartEndDateTime: localWindow(args.startDate, args.endDate),
+              size: fetchSize(want),
             })
           : Promise.resolve([] as Concert[]),
         geo?.metroKey
