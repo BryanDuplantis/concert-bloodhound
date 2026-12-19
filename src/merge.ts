@@ -181,6 +181,58 @@ function moreComplete(a: Concert, b: Concert): boolean {
   return fa !== fb ? fa > fb : a.name.length > b.name.length;
 }
 
+/** Words a room's name shares with unrelated rooms, so sharing only these proves nothing. */
+const GENERIC_VENUE_WORDS = new Set(
+  ("the a at of and by in on theatre theater club nightclub hall room lounge bar grill center centre arena " +
+    "stadium amphitheatre amphitheater auditorium ballroom music live venue stage house park concert event " +
+    "events performing arts tavern pub saloon cafe brewery casino playhouse pavilion").split(" "),
+);
+
+const words = (s: string): string[] =>
+  canonical(s).replace(/'/g, "").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+
+const CITY_WORDS: Record<string, string> = { ft: "fort", st: "saint", mt: "mount" };
+const cityKey = (s: string): string => words(s).map((w) => CITY_WORDS[w] ?? w).join(" ");
+
+/**
+ * Certainly different states? Only two-letter codes are compared. `region` can also
+ * hold a full name, or the country code when Ticketmaster omits the state; neither
+ * says which state a row is in, so neither separates rows.
+ */
+function differentState(a: Concert, b: Concert): boolean {
+  const state = (c: Concert) => {
+    const r = canonical(c.region ?? "");
+    return /^[a-z]{2}$/.test(r) && r !== "us" ? r : null;
+  };
+  const sa = state(a);
+  const sb = state(b);
+  return sa !== null && sb !== null && sa !== sb;
+}
+
+/**
+ * Are these two rows certainly in different places? Only positive evidence counts:
+ * a missing region, city or venue never separates rows.
+ *
+ * Venue names can't be compared for equality. One source spells one room two ways
+ * when two sellers carry it ("Birdland" / "Birdland Jazz Club", "Academy Nightclub" /
+ * "Academy LA"), and in live TM data (2026-12-19) that is far more common than two
+ * rooms sharing an event name, date and time. Every such pair shared a distinctive
+ * word, so rooms in one city are different only when they share none. Accepted
+ * residual: two rooms that do share one ("Terminal 5" / "Terminal West") read as one.
+ */
+function differentPlace(a: Concert, b: Concert): boolean {
+  if (differentState(a, b)) return true;
+  // One room can carry its suburb or borough in one row and its metro in another.
+  if (a.venue && b.venue && canonical(a.venue) === canonical(b.venue)) return false;
+  if (a.city && b.city && cityKey(a.city) !== cityKey(b.city)) return true;
+  if (!a.venue || !b.venue) return false;
+  const cityWords = new Set([a.city, b.city].flatMap((c) => (c ? words(c) : [])));
+  const distinctive = (v: string) => words(v).filter((w) => !GENERIC_VENUE_WORDS.has(w) && !cityWords.has(w));
+  const va = distinctive(a.venue);
+  const vb = new Set(distinctive(b.venue));
+  return va.length > 0 && vb.size > 0 && !va.some((w) => vb.has(w));
+}
+
 /**
  * Collapse duplicate rows WITHIN a single source's own list.
  *
@@ -189,12 +241,18 @@ function moreComplete(a: Concert, b: Concert): boolean {
  * `ticketmaster.com` row, same artist, date, time, and venue, differing only by
  * event id and link. Two rows, one show.
  *
- * Identity here is artist + date + **time**, and the time is load-bearing —
- * unlike the cross-source key below, which omits it. A single source listing the
- * same artist twice on one date at different times is usually two real shows, not
- * a duplicate: Eddie's Attic runs a separate, separately-ticketed early and late
- * show most nights. Keying on artist+date alone would collapse a double-header
- * into one row and hide a show the user could have bought a ticket to — trading
+ * Two rows are one show when they share artist + date + **time**, unless
+ * `differentPlace` finds evidence they are in different places. Both halves are
+ * needed. The place check is there because one name can play several cities at once:
+ * "Emo Nite" ran in four at 21:00 on 2026-12-19, and Trans-Siberian Orchestra tours as
+ * two companies.
+ *
+ * The time is load-bearing, unlike in the cross-source key below, which omits it. A
+ * single source listing the same artist twice on one date at different times is
+ * usually two real shows, not a duplicate: Eddie's Attic runs a separate,
+ * separately-ticketed early and late show most nights. Keying on artist+date alone
+ * would collapse a double-header into one row and hide a show the user could have
+ * bought a ticket to — trading
  * this bug for a worse one at the very venue that exposes it. Two rows sharing an
  * unknown (null) time still collapse; a venue running two shows publishes times.
  *
@@ -206,19 +264,26 @@ function moreComplete(a: Concert, b: Concert): boolean {
  */
 export function dedupeWithinSource(concerts: Concert[]): Concert[] {
   const key = (c: Concert) => `${canonical(c.artists[0] ?? c.name)}|${c.date ?? ""}|${c.time ?? ""}`;
-  const best = new Map<string, Concert>();
-  const order: string[] = [];
+  // `rows` keeps every copy, not just the best one: a surviving row with no venue
+  // would otherwise match anywhere and absorb a show in another city.
+  type Show = { best: Concert; rows: Concert[] };
+  const byKey = new Map<string, Show[]>();
+  const order: Show[] = [];
   for (const c of concerts) {
     const k = key(c);
-    const held = best.get(k);
+    const shows = byKey.get(k) ?? [];
+    byKey.set(k, shows);
+    const held = shows.find((s) => !s.rows.some((r) => differentPlace(r, c)));
     if (!held) {
-      best.set(k, c);
-      order.push(k);
-    } else if (moreComplete(c, held)) {
-      best.set(k, c);
+      const show = { best: c, rows: [c] };
+      shows.push(show);
+      order.push(show);
+      continue;
     }
+    held.rows.push(c);
+    if (moreComplete(c, held.best)) held.best = c;
   }
-  return order.map((k) => best.get(k)!);
+  return order.map((s) => s.best);
 }
 
 /**
@@ -259,14 +324,15 @@ export function artistMatches(c: Concert, query: string): boolean {
  * (Ticketmaster) list, dropping cross-source duplicates. The primary source wins
  * — it carries the price, availability, and ticket links the others don't.
  *
- * Identity is **artist (or title) + date**, deliberately NOT venue. A touring act
- * can't headline two rooms on the same day, so artist+date already identifies the
- * show; the venue only ever caused leaks, because each source formats the same
- * room differently and irreconcilably — "Tabernacle" vs "The Tabernacle",
- * "District - GA" (TM appends the state) vs "District Atlanta" (JamBase appends
- * the city). Tradeoff: a same-artist/same-day pair split across sources (a free
- * in-store + an evening ticketed show; an early and a late set) collapses to the
- * Ticketmaster copy.
+ * Identity is **artist (or title) + date**, unless the rows name different states, and
+ * deliberately NOT venue. Each source formats the same room differently and
+ * irreconcilably — "Tabernacle" vs "The Tabernacle", "District - GA" (TM appends the
+ * state) vs "District Atlanta" (JamBase appends the city). City is left out for the
+ * same reason ("St. Louis" vs "Saint Louis"). The state check exists because some acts
+ * do play two places a day: Mannheim Steamroller's second company was being hidden in
+ * live results on 2026-12-19. Tradeoff: a same-artist/same-day pair split across
+ * sources collapses to the Ticketmaster copy unless both rows name a state and the
+ * states differ (a free in-store + an evening ticketed show; an early and a late set).
  *
  * That tradeoff was accepted on the premise that such pairs are RARE, and 2026-07-16
  * weakened the premise: double-headers turn out to be routine at listening rooms
@@ -284,14 +350,14 @@ export function artistMatches(c: Concert, query: string): boolean {
  */
 export function mergeConcerts(primary: Concert[], extra: Concert[]): Concert[] {
   const key = (c: Concert) => `${canonical(c.artists[0] ?? c.name)}|${c.date ?? ""}`;
-  const seen = new Set(primary.map(key));
+  const seen = new Map<string, Concert[]>();
+  const hold = (c: Concert) => seen.set(key(c), [...(seen.get(key(c)) ?? []), c]);
+  primary.forEach(hold);
   const merged = [...primary];
   for (const c of extra) {
-    const k = key(c);
-    if (!seen.has(k)) {
-      seen.add(k); // a later extra can also dedup against an earlier one
-      merged.push(c);
-    }
+    if (seen.get(key(c))?.some((held) => !differentState(held, c))) continue;
+    hold(c); // a later extra can also dedup against an earlier one
+    merged.push(c);
   }
   return merged;
 }

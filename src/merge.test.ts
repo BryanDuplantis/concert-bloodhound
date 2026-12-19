@@ -99,6 +99,22 @@ test("mergeConcerts collapses same artist+date even at a different venue (docume
   assert.equal(out[0].source, "Ticketmaster");
 });
 
+test("mergeConcerts keeps an act's other company in another state (live: Mannheim Steamroller)", () => {
+  const at = (city: string, region: string | null, source: Concert["source"]) =>
+    concert({ artists: ["Mannheim Steamroller"], date: "2026-12-19", city, region, source });
+  const denver = at("Denver", "CO", "Ticketmaster");
+  assert.equal(mergeConcerts([denver], [at("Tyler", "TX", "JamBase")]).length, 2);
+  assert.equal(mergeConcerts([denver], [at("Denver", "CO", "JamBase")]).length, 1);
+  // Two JamBase cities with Ticketmaster down.
+  assert.equal(mergeConcerts([], [at("Denver", "CO", "JamBase"), at("Tyler", "TX", "JamBase")]).length, 2);
+  // Sources spell cities differently, so a city mismatch inside one state proves nothing.
+  assert.equal(mergeConcerts([at("Saint Louis", "MO", "Ticketmaster")], [at("St. Louis", "MO", "JamBase")]).length, 1);
+  // Nor does a state that is missing, spelled out, or replaced by the country code.
+  for (const region of [null, "Colorado", "US"]) {
+    assert.equal(mergeConcerts([denver], [at("Denver", region, "JamBase")]).length, 1, String(region));
+  }
+});
+
 test("byDateAsc orders earliest first, undated last", () => {
   const a = concert({ date: "2026-07-10" });
   const b = concert({ date: "2026-06-01" });
@@ -301,6 +317,79 @@ test("dedupeWithinSource does NOT collapse an early/late double-header", () => {
     concert({ artists: ["Shawn Mullins"], date: "2026-07-18", time: "21:30:00", venue: "Eddie's Attic" }),
   ];
   assert.equal(dedupeWithinSource(tm).length, 2);
+});
+
+test("dedupeWithinSource keeps one event name running in several cities at once (live: Emo Nite)", () => {
+  // Live TM rows, 2026-12-19 21:00. Four real shows; the fifth row is the Boise
+  // show again through a second seller. Artist|date|time alone left one row of five.
+  const at = (venue: string, city: string, region: string) =>
+    concert({ name: "Emo Nite", artists: ["Emo Nite"], date: "2026-12-19", time: "21:00:00", venue, city, region });
+  const tm = [
+    at("1884 Lounge", "Memphis", "TN"),
+    at("Tulips FTW", "Fort Worth", "TX"),
+    at("Rickshaw Stop", "San Francisco", "CA"),
+    at("Knitting Factory Concert House - Boise", "Boise", "ID"),
+    at("Knitting Factory - Boise", "Boise", "ID"),
+  ];
+  assert.deepEqual(dedupeWithinSource(tm).map((c) => c.city), ["Memphis", "Fort Worth", "San Francisco", "Boise"]);
+  // Same state, different city is still two shows, even at a chain's rooms.
+  const chain = [at("House of Blues Houston", "Houston", "TX"), at("House of Blues Dallas", "Dallas", "TX")];
+  assert.equal(dedupeWithinSource(chain).length, 2);
+});
+
+test("dedupeWithinSource keeps two unrelated rooms in one city", () => {
+  const at = (venue: string) =>
+    concert({ name: "Open Mic Night", date: "2027-01-08", time: "20:00:00", venue, city: "Atlanta", region: "GA" });
+  assert.equal(dedupeWithinSource([at("Eddie's Attic"), at("Smith's Olde Bar")]).length, 2);
+  // Sharing only a generic word doesn't make them one room.
+  assert.equal(dedupeWithinSource([at("Buckhead Theatre"), at("Variety Theatre")]).length, 2);
+  assert.equal(dedupeWithinSource([at("City Tavern"), at("Ormsby's Tavern")]).length, 2);
+  // Live: one promoter's New Year's Eve party at two New York rooms, separately ticketed.
+  const nye = (venue: string) =>
+    concert({ name: "NEW YEAR'S EVE PARTY 2027", date: "2026-12-31", time: "22:00:00", venue, city: "New York", region: "NY" });
+  assert.equal(dedupeWithinSource([nye("Berlin"), nye("Bowery Palace")]).length, 2);
+  // Accepted residual: two rooms sharing a distinctive word still read as one.
+  assert.equal(dedupeWithinSource([nye("Terminal 5"), nye("Terminal West")]).length, 1);
+});
+
+test("dedupeWithinSource doesn't split one show on a place label the source left vague", () => {
+  const at = (venue: string, city: string, region: string) =>
+    concert({ artists: ["Act"], date: "2027-01-15", time: "20:00:00", venue, city, region });
+  // normalizeEvent falls back to the country code when TM omits the state.
+  assert.equal(dedupeWithinSource([at("Tabernacle", "Atlanta", "GA"), at("The Tabernacle", "Atlanta", "US")]).length, 1);
+  // One room under its borough or suburb in one row and its metro in the other.
+  assert.equal(dedupeWithinSource([at("Brooklyn Steel", "Brooklyn", "NY"), at("Brooklyn Steel", "New York", "NY")]).length, 1);
+  // The same room name in two states is two rooms.
+  assert.equal(dedupeWithinSource([at("The Basement", "Nashville", "TN"), at("The Basement", "Columbus", "OH")]).length, 2);
+});
+
+test("dedupeWithinSource still collapses one room spelled two ways (live pairs)", () => {
+  // Every pair is one show sold through two sellers, sampled live 2026-12-19. An exact
+  // venue match in the key would bring all of these back as duplicates.
+  const pairs: [string, string, string, string][] = [
+    ["Buckhead Theatre", "Atlanta", "Buckhead Theatre by SCANA Energy", "Atlanta"],
+    ["Birdland", "New York", "Birdland Jazz Club", "New York"],
+    ["Blue Note Jazz Club - NY", "New York", "Blue Note Jazz Club", "New York"],
+    ["Academy Nightclub", "Los Angeles", "Academy LA", "Los Angeles"],
+    ["Helen DeVitt Jones Theater at The Buddy Holly Hall", "Lubbock", "The Buddy Holly Hall of Performing Arts and Sciences", "Lubbock"],
+    ["Pappy and Harriets Pioneertown Palace", "Pioneertown", "Pappy & Harriet's", "Pioneertown"],
+    ["War Memorial Auditorium-FL", "Fort Lauderdale", "FTL War Memorial Auditorium", "Ft Lauderdale"],
+  ];
+  for (const [v1, c1, v2, c2] of pairs) {
+    const row = (venue: string, city: string) =>
+      concert({ artists: ["Act"], date: "2027-01-15", time: "20:00:00", venue, city, region: "XX" });
+    assert.equal(dedupeWithinSource([row(v1, c1), row(v2, c2)]).length, 1, `${v1} / ${v2}`);
+  }
+});
+
+test("dedupeWithinSource: a row with no place neither splits a show nor bridges two", () => {
+  const row = (p: Partial<Concert>) => concert({ artists: ["Act"], date: "2027-01-15", time: "20:00:00", ...p });
+  const bare = row({ priceMin: 20, priceMax: 30, currency: "USD", genre: "Rock", url: "https://x.test/1", ageRestriction: "18+" });
+  const ga = row({ venue: "Tabernacle", city: "Atlanta", region: "GA" });
+  const co = row({ venue: "Summit", city: "Denver", region: "CO" });
+  assert.equal(dedupeWithinSource([bare, ga]).length, 1);
+  // In this order the bare row wins the Atlanta slot on field count; Denver must not fold into it.
+  assert.equal(dedupeWithinSource([bare, ga, co]).length, 2);
 });
 
 test("dedupeWithinSource preserves first-seen order while swapping in the richer row", () => {
