@@ -1,7 +1,7 @@
 {
   "name": "concert-bloodhound",
   "version": "0.1.0",
-  "description": "MCP server for discovering live concerts via the Ticketmaster Discovery API \u2014 real listings only, never invented.",
+  "description": "MCP server for discovering live concerts via the Ticketmaster Discovery API — real listings only, never invented.",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
@@ -27,7 +27,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.0",
     "express": "^4.22.2",
-    "fast-xml-parser": "5.11.2",
+    "fast-xml-parser": "5.12.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
